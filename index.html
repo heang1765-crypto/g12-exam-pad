@@ -1469,15 +1469,30 @@ function serverSaveState(jsonStr) {
 
     function getEffectiveTeacherClassId() {
       const u = getCurrentUser();
-      if (u && u.role === 'teacher' && u.classId) return u.classId;
+      if (u && u.role === 'teacher') {
+        if (u.classId) return u.classId;
+        if (Array.isArray(u.assignedClasses) && u.assignedClasses.length && u.assignedClasses[0] !== 'ALL') {
+          return u.assignedClasses[0];
+        }
+      }
       return state.ui.activeClassId;
     }
 
     function buildCompactTeacherMap(mapObj, cid) {
       const out = {};
-      Object.keys(mapObj || {}).forEach(pId => {
-        if (mapObj[pId] && mapObj[pId][cid] && Object.keys(mapObj[pId][cid]).length) {
-          out[pId] = { [cid]: mapObj[pId][cid] };
+      const dirty = state._dirtyClassPeriods || {};
+      const allPeriods = new Set(Object.keys(mapObj || {}));
+      Object.keys(dirty).forEach(k => {
+        const parts = k.split('::');
+        if (parts.length === 2 && parts[1] === cid) allPeriods.add(parts[0]);
+      });
+      allPeriods.forEach(pId => {
+        const clsData = mapObj && mapObj[pId] ? mapObj[pId][cid] : undefined;
+        const isDirty = Boolean(dirty[`${pId}::${cid}`]);
+        if (clsData && Object.keys(clsData).length) {
+          out[pId] = { [cid]: clsData };
+        } else if (isDirty) {
+          out[pId] = { [cid]: {} };
         }
       });
       return out;
@@ -1498,6 +1513,53 @@ function serverSaveState(jsonStr) {
         };
       }
       return { mode: 'FULL_SYNC', user: u.name, role: u.role, detail, state };
+    }
+
+    async function fetchCloudStateRaw() {
+      const url = (state.settings.webAppUrl || '').trim();
+      const nativeGas = isGasNativeHost();
+      if (nativeGas) {
+        const raw = await new Promise((resolve, reject) => {
+          google.script.run.withSuccessHandler(resolve).withFailureHandler(reject).serverGetState();
+        });
+        return raw ? JSON.parse(raw) : null;
+      }
+      if (!url) return null;
+      const sep = url.includes('?') ? '&' : '?';
+      const apiUrl = `${url}${sep}api=1&_t=${Date.now()}`;
+      const resp = await fetch(apiUrl, { cache: 'no-store' });
+      return await resp.json();
+    }
+
+    function mergeUntouchedCloudClassesBeforeFullSync(cloudData) {
+      if (!cloudData || !cloudData.classes || !cloudData.classes.length) return;
+      const dirty = state._dirtyClassPeriods || {};
+      if (!state.scores) state.scores = {};
+      if (!state.dailyAttendance) state.dailyAttendance = {};
+
+      // Adopt Cloud's latest scores for every (period, class) that THIS device did NOT intentionally edit/clear!
+      Object.keys(cloudData.scores || {}).forEach(pId => {
+        const cloudP = cloudData.scores[pId] || {};
+        if (!state.scores[pId]) state.scores[pId] = {};
+        Object.keys(cloudP).forEach(cid => {
+          const isDirtyHere = Boolean(dirty[`${pId}::${cid}`]);
+          if (!isDirtyHere) {
+            state.scores[pId][cid] = cloudP[cid];
+          }
+        });
+      });
+
+      // Same for dailyAttendance: never overwrite untouched classes!
+      Object.keys(cloudData.dailyAttendance || {}).forEach(pId => {
+        const cloudP = cloudData.dailyAttendance[pId] || {};
+        if (!state.dailyAttendance[pId]) state.dailyAttendance[pId] = {};
+        Object.keys(cloudP).forEach(cid => {
+          const isDirtyHere = Boolean(dirty[`${pId}::${cid}`]);
+          if (!isDirtyHere) {
+            state.dailyAttendance[pId][cid] = cloudP[cid];
+          }
+        });
+      });
     }
 
     function mergeLocalClassIntoTarget(targetMap, localMap, cid, forceLocalWins) {
@@ -1536,7 +1598,7 @@ function serverSaveState(jsonStr) {
       state._pendingCloudPush = true;
       pendingCloudDetail = detail;
       clearTimeout(cloudSyncTimer);
-      cloudSyncTimer = setTimeout(() => { pushToCloud(pendingCloudDetail, true); }, 450);
+      cloudSyncTimer = setTimeout(() => { pushToCloud(pendingCloudDetail, true); }, 550);
     }
 
     function flushPendingCloudSyncOnExit() {
@@ -1544,6 +1606,8 @@ function serverSaveState(jsonStr) {
       if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
       const url = (state.settings.webAppUrl || '').trim();
       if (!url || isGasNativeHost()) return;
+      const u = getCurrentUser();
+      if (u.role !== 'teacher') return;
       clearTimeout(cloudSyncTimer);
       try {
         const bodyStr = JSON.stringify(buildCloudPayload(pendingCloudDetail));
@@ -1554,6 +1618,7 @@ function serverSaveState(jsonStr) {
       } catch (e) {}
     }
 
+    let isPushingToCloud = false;
     async function pushToCloud(detail = 'ធ្វើបច្ចុប្បន្នភាពទិន្នន័យ', silent = false) {
       const url = (state.settings.webAppUrl || '').trim();
       const nativeGas = isGasNativeHost();
@@ -1570,9 +1635,35 @@ function serverSaveState(jsonStr) {
         if (!silent) showToast('កំពុងដាច់ Internet — ទិន្នន័យត្រូវបានរក្សាទុកសុវត្ថិភាពក្នុងម៉ាស៊ីន ហើយនឹងបញ្ជូនស្វ័យប្រវត្តិពេលមាន Internet!', 'warn');
         return false;
       }
+      if (isPushingToCloud) {
+        hasPendingCloudPush = true;
+        state._pendingCloudPush = true;
+        return false;
+      }
+      isPushingToCloud = true;
       clearTimeout(cloudSyncTimer);
-      if (badge) badge.innerHTML = '<span class="w-2 h-2 rounded-full bg-amber-300 animate-pulse"></span><span>កំពុងរក្សាទុកលើ Cloud...</span>';
+      if (badge) badge.innerHTML = '<span class="w-2 h-2 rounded-full bg-amber-300 animate-pulse"></span><span>កំពុងផ្ទៀងផ្ទាត់ និងរក្សាទុកលើ Cloud...</span>';
       try {
+        const u = getCurrentUser();
+        // CRITICAL MULTI-DEVICE PROTECTION:
+        // Before Admin/Director sends FULL_SYNC, ALWAYS pull & merge untouched classes from Cloud first
+        // so classes submitted from other phones/computers (e.g. November scores) are NEVER overwritten!
+        if (u.role !== 'teacher') {
+          try {
+            const latestCloud = await fetchCloudStateRaw();
+            if (latestCloud && latestCloud.classes && latestCloud.classes.length) {
+              initialCloudLoaded = true;
+              mergeUntouchedCloudClassesBeforeFullSync(latestCloud);
+            }
+          } catch (mergeErr) {
+            hasPendingCloudPush = true;
+            state._pendingCloudPush = true;
+            isPushingToCloud = false;
+            if (badge) badge.innerHTML = '<span class="w-2 h-2 rounded-full bg-amber-400"></span><span>រក្សាទុកក្នុងម៉ាស៊ីន (រង់ចាំភ្ជាប់ Cloud)</span>';
+            return false;
+          }
+        }
+
         state.savedAt = Date.now();
         const bodyStr = JSON.stringify(buildCloudPayload(detail));
         if (nativeGas) {
@@ -1584,13 +1675,16 @@ function serverSaveState(jsonStr) {
         }
         hasPendingCloudPush = false;
         state._pendingCloudPush = false;
+        state._dirtyClassPeriods = {};
         state._lastPushAt = Date.now();
         try { localStorage.setItem(LS_KEY, JSON.stringify(state)); } catch (e) {}
         const tStr = new Date().toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
         if (badge) badge.innerHTML = `<span class="w-2 h-2 rounded-full bg-emerald-400"></span><span>បានរក្សាទុករួមលើ Cloud (${tStr})</span>`;
         if (!silent) showToast('បានបញ្ជូនទិន្នន័យរួមទៅ Google Cloud រួចរាល់!');
+        isPushingToCloud = false;
         return true;
       } catch (err) {
+        isPushingToCloud = false;
         hasPendingCloudPush = true;
         state._pendingCloudPush = true;
         try { localStorage.setItem(LS_KEY, JSON.stringify(state)); } catch (e) {}
@@ -1770,7 +1864,14 @@ function serverSaveState(jsonStr) {
       return (state.scores[periodId] && state.scores[periodId][classId] && state.scores[periodId][classId][sid]) || {};
     }
 
+    function markClassPeriodDirty(periodId, classId) {
+      if (!periodId || !classId) return;
+      if (!state._dirtyClassPeriods || typeof state._dirtyClassPeriods !== 'object') state._dirtyClassPeriods = {};
+      state._dirtyClassPeriods[`${periodId}::${classId}`] = Date.now();
+    }
+
     function setStudentScoreVal(periodId, classId, sid, subKey, val) {
+      markClassPeriodDirty(periodId, classId);
       if (!state.scores[periodId]) state.scores[periodId] = {};
       if (!state.scores[periodId][classId]) state.scores[periodId][classId] = {};
       if (!state.scores[periodId][classId][sid]) state.scores[periodId][classId][sid] = {};
@@ -1809,6 +1910,7 @@ function serverSaveState(jsonStr) {
     }
 
     function setDailyAttCell(periodId, classId, sid, day, val) {
+      markClassPeriodDirty(periodId, classId);
       if (!state.dailyAttendance[periodId]) state.dailyAttendance[periodId] = {};
       if (!state.dailyAttendance[periodId][classId]) state.dailyAttendance[periodId][classId] = {};
       if (!state.dailyAttendance[periodId][classId][sid]) state.dailyAttendance[periodId][classId][sid] = {};
@@ -3102,8 +3204,12 @@ function serverSaveState(jsonStr) {
         openModal('សម្អាតវត្តមានខែនេះ', `<p>តើអ្នកចង់សម្អាតវត្តមានទាំងអស់របស់ថ្នាក់ ${cls.name} ក្នុង ${period.label} មែនទេ?</p>`, [
           { label: 'បោះបង់' },
           { label: 'សម្អាត', cls: 'px-4 py-1.5 rounded-lg text-xs font-medium bg-red-600 text-white', onClick: () => {
-            if (state.dailyAttendance[period.id]) delete state.dailyAttendance[period.id][cls.id];
-            saveState(); showToast('បានសម្អាតវត្តមានរួចរាល់'); renderAttendance();
+            markClassPeriodDirty(period.id, cls.id);
+            if (!state.dailyAttendance[period.id]) state.dailyAttendance[period.id] = {};
+            state.dailyAttendance[period.id][cls.id] = {};
+            saveState(true, `សម្អាតវត្តមាន ${cls.name} ${period.short}`);
+            pushToCloud(`សម្អាតវត្តមាន ${cls.name} ${period.short}`, true);
+            showToast('បានសម្អាតវត្តមានរួចរាល់'); renderAttendance();
           }}
         ]);
       });
@@ -3335,11 +3441,13 @@ function serverSaveState(jsonStr) {
           { label: 'បោះបង់' },
           { label: 'សម្អាតពិន្ទុ', cls: 'px-4 py-1.5 rounded-lg text-xs font-medium bg-red-600 text-white', onClick: () => {
             const target = document.getElementById('clearSubSel').value;
-            if (state.scores[state.ui.activePeriod] && state.scores[state.ui.activePeriod][cls.id]) {
-              if (target === 'ALL') delete state.scores[state.ui.activePeriod][cls.id];
-              else Object.values(state.scores[state.ui.activePeriod][cls.id]).forEach(obj => delete obj[target]);
-            }
-            saveState(); showToast('បានសម្អាតពិន្ទុប្រឡងរួចរាល់!'); renderScores();
+            markClassPeriodDirty(state.ui.activePeriod, cls.id);
+            if (!state.scores[state.ui.activePeriod]) state.scores[state.ui.activePeriod] = {};
+            if (target === 'ALL') state.scores[state.ui.activePeriod][cls.id] = {};
+            else if (state.scores[state.ui.activePeriod][cls.id]) Object.values(state.scores[state.ui.activePeriod][cls.id]).forEach(obj => delete obj[target]);
+            saveState(true, `សម្អាតពិន្ទុ ${cls.name} ${period.short}`);
+            pushToCloud(`សម្អាតពិន្ទុ ${cls.name} ${period.short}`, true);
+            showToast('បានសម្អាតពិន្ទុប្រឡងរួចរាល់!'); renderScores();
           }}
         ]);
       });
@@ -5052,6 +5160,7 @@ function serverSaveState(jsonStr) {
 
     function setBac7RawScore(pObj, classId, sid, subjKey, val) {
       const storeKey = getBac7ScoreStorageKey(pObj);
+      markClassPeriodDirty(storeKey, classId);
       if (!state.scores[storeKey]) state.scores[storeKey] = {};
       if (!state.scores[storeKey][classId]) state.scores[storeKey][classId] = {};
       if (!state.scores[storeKey][classId][sid]) state.scores[storeKey][classId][sid] = {};
